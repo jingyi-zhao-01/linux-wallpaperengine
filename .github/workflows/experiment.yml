@@ -1,6 +1,11 @@
 name: Experiment desktop QA
 on:
   workflow_dispatch:
+    inputs:
+      replay:
+        description: Verify the recorded screenshot delay case on its original revision
+        type: boolean
+        default: false
   push:
     branches: [main, ci/experiment-desktop]
     paths: ['.github/workflows/experiment.yml', 'src/**', 'CMakeLists.txt', 'CMakeModules/**', 'protocols/**']
@@ -10,8 +15,30 @@ on:
 permissions:
   contents: read
 jobs:
+  experiment:
+    name: Experiment desktop verification
+    if: github.repository == 'jingyi-zhao-01/linux-wallpaperengine' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/experiment-desktop')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: product
+          ref: ${{ inputs.replay && 'a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe' || github.sha }}
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: jingyi-zhao-01/experiment
+          ref: 44ec1229ecb5ae4d55b9b7747993b4ed007729f3
+          path: engine
+          ssh-key: ${{ secrets.EXPERIMENT_READ_SSH_KEY }}
+          persist-credentials: false
+      - uses: ./engine/environments/linux-wallpaperengine
+
+  # Untrusted contributions run the native tests without access to Experiment.
   desktop:
-    if: github.repository == 'jingyi-zhao-01/linux-wallpaperengine'
+    if: github.repository == 'jingyi-zhao-01/linux-wallpaperengine' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
