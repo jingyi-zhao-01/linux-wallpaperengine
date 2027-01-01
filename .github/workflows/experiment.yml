@@ -1,0 +1,124 @@
+name: Experiment desktop QA
+on:
+  workflow_dispatch:
+    inputs:
+      explore:
+        description: Also run Pi discovery with the repository's OPENROUTER_API_KEY
+        type: boolean
+        default: false
+      replay:
+        description: Verify the recorded screenshot delay case on its original revision
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['src/**', 'CMakeLists.txt', 'CMakeModules/**', 'protocols/**']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/experiment.yml', 'src/**', 'CMakeLists.txt', 'CMakeModules/**', 'protocols/**']
+permissions:
+  contents: read
+jobs:
+  experiment:
+    name: Experiment desktop verification
+    if: github.repository == 'jingyi-zhao-01/linux-wallpaperengine' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: product
+          ref: ${{ inputs.replay && 'a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe' || github.sha }}
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: jingyi-zhao-01/experiment
+          ref: 44ec1229ecb5ae4d55b9b7747993b4ed007729f3
+          path: engine
+          ssh-key: ${{ secrets.EXPERIMENT_READ_SSH_KEY }}
+          persist-credentials: false
+      - uses: ./engine/environments/linux-wallpaperengine
+      - uses: ./engine
+        if: inputs.explore
+        with:
+          target: product
+          check: /build/output/tests
+          key: ${{ secrets.OPENROUTER_API_KEY }}
+
+  # Untrusted contributions run the native tests without access to Experiment.
+  desktop:
+    if: github.repository == 'jingyi-zhao-01/linux-wallpaperengine' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build player and tests
+        run: |
+          docker build -t wallpaper-qa -f - . <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config git ca-certificates python3 \
+              libgl-dev libglew-dev freeglut3-dev libsdl2-dev liblz4-dev libavcodec-dev libavformat-dev \
+              libavutil-dev libswscale-dev libglm-dev libglfw3-dev libmpv-dev libfftw3-dev libfreetype-dev \
+              libdbus-1-dev libpulse-dev libxxf86vm-dev libxrandr-dev libgl1-mesa-dri libglx-mesa0 \
+              libgtk-3-0t64 libnss3 libasound2t64 xvfb xauth ffmpeg dbus-x11
+          RUN mkdir /build /src && chown 1000:1000 /build /src
+          WORKDIR /src
+          COPY --chown=1000:1000 . .
+          USER 1000:1000
+          RUN cmake -G Ninja -S . -B /build -DBUILD_TESTING=1 -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" -DCMAKE_C_FLAGS_RELEASE="-O0 -DNDEBUG" \
+              && cmake --build /build --target linux-wallpaperengine tests --parallel 3 && rm -f /build/cef/*.tar.bz2
+          DOCKER
+      - name: Run native tests and record an X11 playback
+        run: |
+          mkdir -m 0770 evidence
+          docker run --rm -i --init --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --network none --user "1000:$(id -g)" --pids-limit 256 --shm-size 192m \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m -v "$PWD/evidence:/evidence" \
+            -e HOME=/tmp -e LIBGL_ALWAYS_SOFTWARE=1 -e XDG_SESSION_TYPE=x11 -e SDL_AUDIODRIVER=dummy \
+            wallpaper-qa dbus-run-session -- xvfb-run -a -s '-screen 0 640x360x24 -nolisten tcp' bash -seuo pipefail <<'TEST'
+          /build/output/tests | tee /evidence/tests.log
+          cd /tmp
+          mkdir assets wallpaper
+          echo '{"type":"video","title":"Playback check","file":"motion.mp4"}' > wallpaper/project.json
+          ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24 -t 12 -c:v libx264 -threads 2 wallpaper/motion.mp4
+          /build/output/linux-wallpaperengine --window 0x0x640x360 --silent --no-audio-processing --fps 24 --hwdec no \
+            --assets-dir /tmp/assets --screenshot /tmp/player.png /tmp/wallpaper > /evidence/player.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..150}; do
+            if test -s player.png; then break; fi
+            kill -0 "$pid" || { cat /evidence/player.log; exit 1; }
+            sleep 0.1
+          done
+          test -s player.png
+          ffmpeg -nostdin -loglevel error -f x11grab -video_size 640x360 -framerate 12 -i "$DISPLAY" \
+            -t 4 -c:v libx264 -threads 2 -pix_fmt yuv420p -movflags +faststart /evidence/desktop.mp4
+          kill -0 "$pid"
+          cp player.png /evidence/
+          ffmpeg -nostdin -loglevel error -i /evidence/desktop.mp4 -vf fps=2,scale=64:36 -f framemd5 /evidence/frames.txt
+          awk -F, '!/^#/ {seen[$NF]++} END {print length(seen), "distinct sampled frames"; exit(length(seen)<4)}' /evidence/frames.txt
+          TEST
+      - uses: actions/upload-artifact@v6
+        id: proof
+        if: always()
+        with:
+          name: experiment-desktop
+          path: evidence
+          retention-days: 14
+      - name: Experiment test report
+        if: always()
+        env:
+          PROOF: ${{ steps.proof.outputs.artifact-url }}
+          RESULT: ${{ job.status }}
+        run: |
+          {
+            echo "### Experiment desktop QA · $RESULT"
+            echo "Tested \`$GITHUB_SHA\` on X11 with software OpenGL."
+            if [[ -n "$PROOF" ]]; then echo "[Download desktop evidence]($PROOF)"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
