@@ -1,0 +1,30 @@
+name: Sync Experiment evidence
+on:
+  workflow_run:
+    workflows: [Experiment desktop QA]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+jobs:
+  sync:
+    if: github.repository == 'jingyi-zhao-01/linux-wallpaperengine' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The publisher reads artifact bytes. Never check out or run the tested revision here.
+      - uses: actions/checkout@v6
+        with:
+          repository: jingyi-zhao-01/experiment
+          ref: 1058c912e9b5fd97a662dadcd442b29e662a47e5
+          ssh-key: ${{ secrets.EXPERIMENT_READ_SSH_KEY }}
+          persist-credentials: false
+          sparse-checkout: scripts/publish.py
+          sparse-checkout-cone-mode: false
+      - name: Publish desktop results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/publish.py
