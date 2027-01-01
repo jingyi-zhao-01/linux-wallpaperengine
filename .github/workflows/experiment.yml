@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: jingyi-zhao-01/experiment
-          ref: 44ec1229ecb5ae4d55b9b7747993b4ed007729f3
+          ref: f5169a91365bc75cab3e548e8aa32f45a8b017c0
           path: engine
           ssh-key: ${{ secrets.EXPERIMENT_READ_SSH_KEY }}
           persist-credentials: false
